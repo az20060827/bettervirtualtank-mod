@@ -2,7 +2,7 @@
  MOD: Better Virtual Tank (更好的虚拟鱼缸)
 ========================================
 仓库      : https://github.com/az20060827/bettervirtualtank-mod
-版本      : alpha 1 (3.0)
+版本      : alpha 2 (3.0)
 入口文件  : mod.dll
 适用游戏  : 怪怪水族箱 Insaniquarium 中文版 + 英文版 (同一个 mod.dll)
             exe 支持列表与 MD5 见仓库 README
@@ -23,6 +23,8 @@
 ----------------------------------------
 mod.dll            mod 主程序 (入口)
 mod.txt            本说明
+mod.ini            可选配置 ([Pager] Pages, 页数上限 1-5)
+sprites\pageprev.png / pagenext.png   翻页按钮图 (缺失时用内置图块)
 
 ----------------------------------------
 日志

@@ -1,0 +1,40 @@
+﻿Better Virtual Tank 安装说明
+============================
+
+Better Virtual Tank（更好的虚拟鱼缸）是《怪怪水族箱 / Insaniquarium》的功能模块：
+把虚拟鱼缸容量从 20 条提到 100 条，并在「鱼的设置」界面加翻页条；
+超过 20 条也能翻页查看和购买。中文版、英文版通用（同一个 mod.dll）。
+
+一、安装
+--------
+1. 先从加载器仓库下载 wsock32.dll，放到游戏根目录（与 exe 同目录）：
+   https://github.com/az20060827/insaniquarium-mod-loader/releases/latest
+   （游戏根目录里已经有 wsock32.dll（已装过加载器），这一步跳过即可。）
+2. 把解压出来的 mods\BetterVirtualTank\ 整个文件夹放到游戏目录的 mods\ 里面：
+   应得到 <游戏目录>\mods\BetterVirtualTank\mod.dll、mod.txt、mod.ini、sprites\。
+3. 正常启动游戏，进入鱼缸的「鱼的设置」界面即可看到翻页条。
+
+二、配置（可选）
+--------
+mods\BetterVirtualTank\mod.ini 的 [Pager] Pages 可以调页数上限（1-5，默认 5）。
+容量上限固定 100 条。
+
+三、翻页方法
+--------
+* 翻页按钮（屏幕左下 / 右下角）。
+* 热键：PageUp / PageDown。
+* 鼠标滚轮（在鱼的设置界面内）。
+
+四、卸载
+--------
+删除 <游戏目录>\mods\BetterVirtualTank\ 文件夹即可。
+（如需要卸载加载器，再删除游戏根目录的 wsock32.dll。）
+
+五、日志
+--------
+<游戏目录>\logs\tankmod_YYYYMMDD_HHMMSS.txt。每次启动生成一个，不覆盖旧日志。
+
+六、链接
+--------
+源码仓库：https://github.com/az20060827/bettervirtualtank-mod
+加载器：  https://github.com/az20060827/insaniquarium-mod-loader

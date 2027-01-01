@@ -25,6 +25,15 @@
 #include <wchar.h>
 #pragma comment(lib, "msimg32.lib")     // TransparentBlt for the pill plates
 
+// ING: the pager is drawn into the game's own framebuffer (MemoryImage +
+// BltRotated, same pipeline as GiftBox v8 / ModMenu v7.9) so OBS game capture
+// records it.  GDI+ only loads the sprite PNGs.
+#include <gdiplus.h>
+using namespace Gdiplus;
+#pragma comment(lib, "gdiplus.lib")
+
+static char g_modDir[MAX_PATH] = { 0 };
+
 // the Fish Setup pager now uses the game's OWN button art -- the same
 // DialogButton2.gif purple pill (3 states) the help screen's Previous/Next
 // buttons are made of, embedded as 24-bit DIBs keyed to RGB(1,0,0)
@@ -111,8 +120,13 @@ static volatile LONG g_btnShown = 0;
 static DWORD g_cont = 0;              // board's object-set container (see FilterHook)
 static DWORD g_contOff = 0;           // g_cont - mBoard, stable across rebuilds
 
-#define MAX_PAGE 4                    // 5 pages = 100 fish
 #define TANK_MAX 100                  // usable virtual-tank ids: 0..99
+#define PAGE_CAP 5                    // hard cap: TANK_MAX / 20 fish per page
+// Total page count is configurable in mods\BetterVirtualTank\mod.ini:
+//   [Pager]
+//   Pages=5          ; total page count, 1..PAGE_CAP (5 pages = 100 fish)
+// Loaded once in DllMain (see LoadConfig).
+static int g_maxPage = PAGE_CAP;
 
 #define ADP(va) ((DWORD)((va) + g_delta))
 #define WM_PAGE (WM_APP + 0x71)
@@ -148,6 +162,7 @@ static int FsFull(void) { return pIQGetFull ? pIQGetFull() : 0; }
 static void InitOnce();
 static void FrameRestore();
 static BOOL CALLBACK EnumCb(HWND h, LPARAM lp);
+static void IngOnDraw(void* gfx);   // ING pager draw (defined below)
 
 // Picked once, right after the base address is known (see InstallHooks).
 static void PickProfile() {
@@ -164,6 +179,19 @@ static void PickProfile() {
                                            // checks below will refuse to patch
         LOG("profile: UNKNOWN build\n");
     }
+}
+
+// mods\BetterVirtualTank\mod.ini -> [Pager] Pages = total page count (1..5)
+static void LoadConfig(void) {
+    char ini[MAX_PATH];
+    if (g_modDir[0]) strcpy_s(ini, MAX_PATH, g_modDir);
+    else strcpy_s(ini, MAX_PATH, "mods\\");
+    strcat_s(ini, MAX_PATH, "mod.ini");
+    int v = GetPrivateProfileIntA("Pager", "Pages", PAGE_CAP, ini);
+    if (v < 1) v = 1;
+    if (v > PAGE_CAP) v = PAGE_CAP;
+    g_maxPage = v;
+    LOG("config: [Pager] Pages=%d (%s)\n", g_maxPage, ini);
 }
 
 // Is the game (or the strip itself) the foreground app right now?
@@ -203,11 +231,17 @@ static void ApplyStripZOrder(void) {
 
 static void MoveOverlay(void) {
     if (!g_btnHwnd || !g_gameHwnd) return;
-    RECT gr; GetWindowRect(g_gameHwnd, &gr);
-    int w = 272, h = 36;
-    int x = gr.left + (gr.right - gr.left - w) / 2;
-    int y = gr.top + 48;
-    SetWindowPos(g_btnHwnd, NULL, x, y, w, h,
+    // The strip spans the bottom band of the game's client area: the pager
+    // pills sit in the two bottom corners, the page label in the middle (all
+    // drawn in-game; this window only catches the clicks).  Positioned from
+    // client space so title-bar / border sizes can never shift it.
+    RECT cr; GetClientRect(g_gameHwnd, &cr);
+    int cw = cr.right - cr.left, ch = cr.bottom - cr.top;
+    if (cw < 200 || ch < 200) return;
+    POINT pt = { 0, 0 };
+    ClientToScreen(g_gameHwnd, &pt);
+    int h = 44;
+    SetWindowPos(g_btnHwnd, NULL, pt.x, pt.y + ch - h, cw, h,
                  SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
@@ -250,7 +284,6 @@ static char g_dbPath[MAX_PATH] = { 0 };
 // Folder holding this mod.dll (e.g. <game>\mods\BetterVirtualTank\).  Set once
 // in DllMain from our own HMODULE so every mod keeps its data next to itself,
 // independent of where the exe is or what the folder is named.
-static char g_modDir[MAX_PATH] = { 0 };
 static volatile LONG g_fixCount = 0;
 static volatile LONG g_diagCount = 0;
 static volatile LONG g_badCapture = 0, g_badShape = 0;
@@ -858,28 +891,513 @@ __declspec(naked) static void CtorHookEN() {
     }
 }
 
+// ================= ING: pager drawn into the game framebuffer ================
+// Same pipeline as GiftBox v8 / ModMenu v7.9: build static game MemoryImages
+// once (never rewritten afterwards - DDImage::BltRotated purges the pixel
+// buffer after the first draw) and Blt them from the Fish Setup screen's own
+// per-frame draw, which this DLL already hooks.  OBS game capture records it.
+//   CN: MemoryImage ctor base+0x1584E0, vtable base+0x299E3C
+//   EN: MemoryImage ctor base+0x5DA10,  vtable base+0x1B13B4
+// The TankPageBtn window stays only as an invisible click-catcher over the two
+// corner pill zones (colour-key + alpha 1), so clicks keep working while the
+// picture itself lives inside the game surface.
+
+typedef unsigned int u32;
+#define ING_IMG_SIZE       0x70
+#define ING_IMG_W_OFF      0x24
+#define ING_IMG_H_OFF      0x28
+#define ING_IMG_BITS_OFF   0x38
+#define ING_GFX_IMAGE_OFF  0x04
+#define ING_GFX_CLIP_OFF   0x20
+#define ING_GFX_MODE_OFF   0x44
+#define ING_SLOT_BLT       11
+#define ING_SLOT_BITS      25
+#define ING_SLOT_CREATE    30
+#define ING_SLOT_GETBITS   31
+#define ING_SLOT_SETMODE   32
+
+typedef void (__thiscall *IngCtorFn)(void*, void*);
+typedef void (__thiscall *IngCreateFn)(void*, int, int);
+typedef void* (__thiscall *IngGetBitsFn)(void*);
+typedef void (__thiscall *IngSetModeFn)(void*, int, int);
+typedef void (__thiscall *IngVoidFn)(void*);
+struct IngRect  { int x, y, w, h; };
+struct IngColor { int r, g, b, a; };      // Sexy::Color = four ints
+typedef void (__thiscall *IngBltFn)(void*, void*, float, float,
+                                    const IngRect*, const IngRect*,
+                                    const IngColor*, int, double, float, float);
+
+static volatile BOOL g_ingOk = FALSE, g_ingTried = FALSE;
+static BOOL g_ingLogOnce = FALSE;
+
+// pager layout on the 640x480 surface (client coordinates); the pills sit in
+// the two bottom corners, the page label centred just above the bottom edge
+static int g_prevW = 69, g_prevH = 17;    // per-pill size (from the sprite)
+static int g_nextW = 69, g_nextH = 17;
+
+static void* g_ingPrev = 0;               // MemoryImage: prev pill
+static void* g_ingPrevH = 0;              // hover state (glow plate)
+static void* g_ingPrevP = 0;              // pressed state
+static void* g_ingNext = 0;               // MemoryImage: next pill
+static void* g_ingNextH = 0;
+static void* g_ingNextP = 0;
+static void* g_ingLbl[PAGE_CAP];          // one page label image per page
+static int   g_ingLblW[PAGE_CAP], g_ingLblH[PAGE_CAP];
+static unsigned char* g_pillPrevBgra = 0;
+static unsigned char* g_pillNextBgra = 0;
+
+// hover / press state lives here so both the overlay window and the in-game
+// drawing can read it (moved up from the strip section below)
+static int g_hoverBtn = 0;     // -1 prev / +1 next / 0 none
+static int g_pressBtn = 0;     // -1 / +1 while left button is held
+
+static u32 Rd32(u32 a) { return *(volatile u32*)(uintptr_t)a; }
+
+static BOOL IngReadable(const void* p, size_t n) {
+    uintptr_t a = (uintptr_t)p, end = a + n;
+    if (!a || end < a) return FALSE;
+    while (a < end) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery((const void*)a, &mbi, sizeof(mbi))) return FALSE;
+        if (mbi.State != MEM_COMMIT) return FALSE;
+        if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return FALSE;
+        a = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+    }
+    return TRUE;
+}
+
+static ULONG_PTR g_gdipToken = 0;
+static BOOL GdipInitMod(void) {
+    if (g_gdipToken) return TRUE;
+    GdiplusStartupInput in;
+    in.GdiplusVersion = 1; in.DebugEventCallback = NULL;
+    in.SuppressBackgroundThread = FALSE; in.SuppressExternalCodecs = FALSE;
+    return GdiplusStartup(&g_gdipToken, &in, NULL) == Ok;
+}
+static unsigned char* LoadPngBgraMod(const char* path, int* outW, int* outH) {
+    *outW = *outH = 0;
+    if (!GdipInitMod()) return NULL;
+    WCHAR wpath[MAX_PATH * 2];
+    if (!MultiByteToWideChar(CP_ACP, 0, path, -1, wpath, MAX_PATH * 2)) return NULL;
+    Bitmap bmp(wpath, FALSE);
+    if (bmp.GetLastStatus() != Ok) return NULL;
+    const UINT w = bmp.GetWidth(), h = bmp.GetHeight();
+    unsigned char* out = NULL;
+    if (w && h && w <= 512 && h <= 512) {
+        Rect r(0, 0, (INT)w, (INT)h);
+        BitmapData bd;
+        if (bmp.LockBits(&r, ImageLockModeRead, PixelFormat32bppARGB, &bd) == Ok) {
+            out = (unsigned char*)malloc((size_t)w * h * 4);
+            if (out) for (UINT y = 0; y < h; y++)
+                memcpy(out + (size_t)y * w * 4,
+                       (const unsigned char*)bd.Scan0 + (INT_PTR)y * bd.Stride, (size_t)w * 4);
+            bmp.UnlockBits(&bd);
+        }
+    }
+    if (out) { *outW = (int)w; *outH = (int)h; }
+    return out;
+}
+
+// sprites\pageprev.png / pagenext.png inside this mod's folder (the game's own
+// pill art, lifted from a screenshot); a missing file falls back to the
+// built-in DialogButton2 plate below.
+static unsigned char* LoadPillArt(const char* name, int* w, int* h) {
+    char path[MAX_PATH * 2];
+    unsigned char* p = NULL;
+    if (g_modDir[0]) {
+        sprintf(path, "%ssprites\\%s", g_modDir, name);
+        p = LoadPngBgraMod(path, w, h);
+        if (p) LOG("ING: sprite %s from file %dx%d\n", name, *w, *h);
+    }
+    return p;
+}
+
+// built-in fallback: 24bpp bottom-up DIB keyed to RGB(1,0,0) -> BGRA
+static unsigned char* PlateToBgra(const unsigned char* dib, int w, int h) {
+    const BITMAPINFOHEADER* bh = (const BITMAPINFOHEADER*)dib;
+    if (!dib || bh->biBitCount != 24 || bh->biHeight != h || (int)bh->biWidth != w)
+        return NULL;
+    int stride = ((w * 3) + 3) & ~3;
+    unsigned char* out = (unsigned char*)calloc((size_t)w * h, 4);
+    if (!out) return NULL;
+    for (int y = 0; y < h; y++) {
+        const unsigned char* src = dib + 40 + (h - 1 - y) * stride;
+        unsigned char* dst = out + (size_t)y * w * 4;
+        for (int x = 0; x < w; x++) {
+            const unsigned char* sp = src + x * 3;   // B,G,R
+            unsigned char* dp = dst + x * 4;
+            dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2];
+            dp[3] = (sp[0] == 0 && sp[1] == 0 && sp[2] == 1) ? 0 : 255;
+        }
+    }
+    return out;
+}
+
+// "第 X / N 页" (CN) or "Page X / N" (EN): white glyphs with a black outline.
+// Two GDI passes into a top-down 32bpp DIB give the coverage maps (glyph on
+// black, outline on white); alpha is the max of the two.  One static image per
+// page, built once at init, never rewritten afterwards.
+static unsigned char* RenderPageLabel(int page, int* outW, int* outH) {
+    *outW = *outH = 0;
+    wchar_t txt[48];
+    if (g_en) wsprintfW(txt, L"Page %d / %d", page + 1, g_maxPage);
+    else      wsprintfW(txt, L"第 %d / %d 页", page + 1, g_maxPage);
+    HDC sdc = GetDC(NULL);
+    HDC mdc = CreateCompatibleDC(sdc);
+    HFONT f = CreateFontA(-13, 0, 0, 0, FW_BOLD, 0, 0, 0,
+        g_en ? ANSI_CHARSET : DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0,
+        g_en ? "Tahoma" : "Microsoft YaHei");
+    HGDIOBJ of = SelectObject(mdc, f);
+    RECT rc = { 0, 0, 220, 40 };
+    DrawTextW(mdc, txt, -1, &rc, DT_CALCRECT | DT_NOPREFIX);
+    int w = rc.right - rc.left + 6, h = rc.bottom - rc.top + 6;
+    if (w < 8) w = 8;
+    if (w > 220) w = 220;
+    if (h < 8) h = 8;
+    if (h > 48) h = 48;
+    BITMAPINFO bi; ZeroMemory(&bi, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = NULL;
+    HBITMAP hb = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    unsigned char* out = NULL;
+    if (hb && bits) {
+        HGDIOBJ ob = SelectObject(mdc, hb);
+        RECT fill = { 0, 0, w, h };
+        RECT tr = { 3, 3, w - 3, h - 3 };
+        // pass 1: outline coverage (black text on white)
+        HBRUSH wb = CreateSolidBrush(RGB(255, 255, 255));
+        FillRect(mdc, &fill, wb); DeleteObject(wb);
+        SetBkMode(mdc, TRANSPARENT);
+        SetTextColor(mdc, RGB(0, 0, 0));
+        RECT t2;
+        for (int k = 0; k < 4; k++) {
+            t2 = tr;
+            if (k == 0) OffsetRect(&t2, -1, 0);
+            if (k == 1) OffsetRect(&t2, 1, 0);
+            if (k == 2) OffsetRect(&t2, 0, -1);
+            if (k == 3) OffsetRect(&t2, 0, 1);
+            DrawTextW(mdc, txt, -1, &t2, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+        unsigned char* p1 = (unsigned char*)malloc((size_t)w * h * 4);
+        if (p1) {
+            memcpy(p1, bits, (size_t)w * h * 4);
+            // pass 2: glyph coverage (white text on black)
+            HBRUSH bb = CreateSolidBrush(RGB(0, 0, 0));
+            FillRect(mdc, &fill, bb); DeleteObject(bb);
+            SetTextColor(mdc, RGB(255, 255, 255));
+            DrawTextW(mdc, txt, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            out = (unsigned char*)calloc((size_t)w * h, 4);
+            if (out) for (int i = 0; i < w * h; i++) {
+                int glyph = ((const unsigned char*)bits)[i * 4 + 1];  // G of white
+                int line = 255 - p1[i * 4 + 1];                      // outline cov.
+                int al = glyph > line ? glyph : line;
+                unsigned char* dp = out + i * 4;
+                dp[0] = dp[1] = dp[2] = (glyph >= line) ? 255 : 0;
+                dp[3] = (unsigned char)al;
+            }
+            free(p1);
+        }
+        SelectObject(mdc, ob);
+    }
+    if (hb) DeleteObject(hb);
+    SelectObject(mdc, of);
+    DeleteObject(f);
+    DeleteDC(mdc);
+    ReleaseDC(NULL, sdc);
+    if (out) { *outW = w; *outH = h; }
+    return out;
+}
+
+// Pills: "Previous" / "Next" or CN 上一页 / 下一页 (white text, black outline)
+// composited onto the built-in 89x33 DialogButton2 plate.  The plate carries
+// the native look AND the native hover glow (pass g_btnHover / g_btnPress for
+// the hover / pressed states).  This replaces the small 69x17 PNG art so the
+// Chinese edition gets the same button style and size as the English one.
+static unsigned char* RenderBtn(const wchar_t* txt, int* outW, int* outH,
+                                const unsigned char* dib) {
+    *outW = 89; *outH = 33;
+    unsigned char* plate = PlateToBgra(dib, 89, 33);
+    if (!plate) return NULL;
+    HDC sdc = GetDC(NULL);
+    HDC mdc = CreateCompatibleDC(sdc);
+    HFONT f = CreateFontA(-13, 0, 0, 0, FW_BOLD, 0, 0, 0,
+        g_en ? ANSI_CHARSET : DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0,
+        g_en ? "Tahoma" : "Microsoft YaHei");
+    HGDIOBJ of = SelectObject(mdc, f);
+    BITMAPINFO bi; ZeroMemory(&bi, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = 89; bi.bmiHeader.biHeight = -33;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = NULL;
+    HBITMAP hb = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (hb && bits) {
+        HGDIOBJ ob = SelectObject(mdc, hb);
+        RECT fill = { 0, 0, 89, 33 };
+        RECT tr = { 0, 0, 89, 33 };
+        HBRUSH wb = CreateSolidBrush(RGB(255, 255, 255));
+        FillRect(mdc, &fill, wb); DeleteObject(wb);
+        SetBkMode(mdc, TRANSPARENT);
+        SetTextColor(mdc, RGB(0, 0, 0));
+        RECT t2;
+        for (int k = 0; k < 4; k++) {
+            t2 = tr;
+            if (k == 0) OffsetRect(&t2, -1, 0);
+            if (k == 1) OffsetRect(&t2, 1, 0);
+            if (k == 2) OffsetRect(&t2, 0, -1);
+            if (k == 3) OffsetRect(&t2, 0, 1);
+            DrawTextW(mdc, txt, -1, &t2, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+        unsigned char* p1 = (unsigned char*)malloc((size_t)89 * 33 * 4);
+        if (p1) {
+            memcpy(p1, bits, (size_t)89 * 33 * 4);
+            HBRUSH bb = CreateSolidBrush(RGB(0, 0, 0));
+            FillRect(mdc, &fill, bb); DeleteObject(bb);
+            SetTextColor(mdc, RGB(255, 255, 255));
+            DrawTextW(mdc, txt, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            for (int i = 0; i < 89 * 33; i++) {
+                int glyph = ((const unsigned char*)bits)[i * 4 + 1];
+                int line = 255 - p1[i * 4 + 1];
+                int ta = glyph > line ? glyph : line;   // text alpha
+                if (ta > 0) {
+                    plate[i * 4 + 0] = plate[i * 4 + 1] = plate[i * 4 + 2] =
+                        (glyph >= line) ? 255 : 0;
+                    if (ta > plate[i * 4 + 3]) plate[i * 4 + 3] = (unsigned char)ta;
+                }
+            }
+            free(p1);
+        }
+        SelectObject(mdc, ob);
+    }
+    if (hb) DeleteObject(hb);
+    SelectObject(mdc, of);
+    DeleteObject(f);
+    DeleteDC(mdc);
+    ReleaseDC(NULL, sdc);
+    return plate;
+}
+
+static void* IngMakeImage(u32 app, int w, int h, const unsigned char* bgra) {
+    u32 base = g_base;
+    u32 ctor = base + (g_en ? 0x5DA10u : 0x1584E0u);
+    u32 expected = base + (g_en ? 0x1B13B4u : 0x299E3Cu);
+    u32 obj = (u32)(uintptr_t)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, ING_IMG_SIZE);
+    if (!obj) return NULL;
+    ((IngCtorFn)(uintptr_t)ctor)((void*)(uintptr_t)obj, (void*)(uintptr_t)app);
+    if (Rd32(obj) != expected) {
+        LOG("ING: MemoryImage ctor check FAILED: vptr=%08X want %08X\n",
+            Rd32(obj), expected);
+        return NULL;
+    }
+    ((IngCreateFn)(uintptr_t)Rd32(expected + ING_SLOT_CREATE * 4))((void*)(uintptr_t)obj, w, h);
+    ((IngGetBitsFn)(uintptr_t)Rd32(expected + ING_SLOT_GETBITS * 4))((void*)(uintptr_t)obj);
+    ((IngSetModeFn)(uintptr_t)Rd32(expected + ING_SLOT_SETMODE * 4))((void*)(uintptr_t)obj, 1, 1);
+    u32 iw = Rd32(obj + ING_IMG_W_OFF), ih = Rd32(obj + ING_IMG_H_OFF);
+    u32 bits = Rd32(obj + ING_IMG_BITS_OFF);
+    if (iw != (u32)w || ih != (u32)h || !bits ||
+        !IngReadable((const void*)(uintptr_t)bits, (size_t)w * h * 4)) {
+        LOG("ING: MemoryImage bad: %ux%u bits=%08X (want %dx%d)\n", iw, ih, bits, w, h);
+        return NULL;
+    }
+    memcpy((void*)(uintptr_t)bits, bgra, (size_t)w * h * 4);
+    ((IngVoidFn)(uintptr_t)Rd32(expected + ING_SLOT_BITS * 4))((void*)(uintptr_t)obj);
+    return (void*)(uintptr_t)obj;
+}
+
+static void IngBlt(u32 dest, u32 blt, void* img, int x, int y, int w, int h,
+                   const IngRect* clip, int mode) {
+    IngColor white = { 255, 255, 255, 255 };
+    IngRect src = { 0, 0, w, h };
+    ((IngBltFn)(uintptr_t)blt)((void*)(uintptr_t)dest, img, (float)x, (float)y,
+                               &src, clip, &white, mode, 0.0, w * 0.5f, h * 0.5f);
+}
+
+static void IngDraw(void* graphics) {
+    u32 gfx = (u32)(uintptr_t)graphics;
+    u32 dest = Rd32(gfx + ING_GFX_IMAGE_OFF);
+    if (!dest) return;
+    u32 dvt = Rd32(dest);
+    if (dvt < g_base || dvt >= g_base + 0x400000) return;
+    u32 blt = Rd32(dvt + ING_SLOT_BLT * 4);
+    if (blt < g_base || blt >= g_base + 0x400000) return;
+    IngRect clip;
+    clip.x = (int)Rd32(gfx + ING_GFX_CLIP_OFF);
+    clip.y = (int)Rd32(gfx + ING_GFX_CLIP_OFF + 4);
+    clip.w = (int)Rd32(gfx + ING_GFX_CLIP_OFF + 8);
+    clip.h = (int)Rd32(gfx + ING_GFX_CLIP_OFF + 12);
+    if (clip.w <= 0 || clip.h <= 0) { clip.x = 0; clip.y = 0; clip.w = 640; clip.h = 480; }
+    int mode = (int)Rd32(gfx + ING_GFX_MODE_OFF);
+    if (!g_ingLogOnce) {
+        g_ingLogOnce = TRUE;
+        LOG("ING: first draw gfx=%08X dest=%08X dvt=%08X blt=%08X mode=%d clip=%d,%d,%d,%d\n",
+            gfx, dest, dvt, blt, mode, clip.x, clip.y, clip.w, clip.h);
+    }
+    // bottom-left / bottom-right corner pills; hover = glow plate, press sinks 2 px
+    if (g_ingPrev) {
+        void* im = (g_pressBtn == -1 && g_ingPrevP) ? g_ingPrevP
+                 : (g_hoverBtn == -1 && g_ingPrevH) ? g_ingPrevH : g_ingPrev;
+        int sink = (g_pressBtn == -1) ? 2 : 0;
+        IngBlt(dest, blt, im, 6, 480 - g_prevH - 5 + sink, g_prevW, g_prevH, &clip, mode);
+    }
+    if (g_ingNext) {
+        void* im = (g_pressBtn == 1 && g_ingNextP) ? g_ingNextP
+                 : (g_hoverBtn == 1 && g_ingNextH) ? g_ingNextH : g_ingNext;
+        int sink = (g_pressBtn == 1) ? 2 : 0;
+        IngBlt(dest, blt, im, 640 - 6 - g_nextW, 480 - g_nextH - 5 + sink,
+               g_nextW, g_nextH, &clip, mode);
+    }
+    // page label, flush to the bottom edge (display-only, never blocks clicks)
+    int pg = g_page;
+    if (pg < 0) pg = 0;
+    if (pg > g_maxPage - 1) pg = g_maxPage - 1;
+    if (g_ingLbl[pg])
+        IngBlt(dest, blt, g_ingLbl[pg], (640 - g_ingLblW[pg]) / 2, 480 - g_ingLblH[pg],
+               g_ingLblW[pg], g_ingLblH[pg], &clip, mode);
+}
+
+// called every frame from DrawTickHook (game thread); gfx = the Graphics*
+// stack argument of the Fish Setup draw routine.  Everything is validated
+// before use so a wrong signature can never crash the game.
+static void IngOnDraw(void* gfx) {
+    if (!g_ingOk || !gfx) return;
+    __try {
+        u32 g = (u32)(uintptr_t)gfx;
+        if (!IngReadable((const void*)(uintptr_t)g, 0x50)) return;
+        u32 img = Rd32(g + ING_GFX_IMAGE_OFF);
+        if (!img || !IngReadable((const void*)(uintptr_t)img, ING_IMG_SIZE)) return;
+        u32 ivt = Rd32(img);
+        if (ivt < g_base + 0x10000 || ivt >= g_base + 0x400000) return;
+        int cw = (int)Rd32(g + ING_GFX_CLIP_OFF + 8);
+        int ch = (int)Rd32(g + ING_GFX_CLIP_OFF + 12);
+        int cm = (int)Rd32(g + ING_GFX_MODE_OFF);
+        if (cw < 0 || cw > 4096 || ch < 0 || ch > 4096) return;
+        if (cm < 0 || cm > 64) return;
+        IngDraw(gfx);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { }
+}
+
+// one-time image build, run from BtnWatch once the Fish Setup ctor has run
+static void IngTick(void) {
+    if (g_ingOk || g_ingTried) return;
+    if (!g_app || !g_screen || !g_base) return;
+    g_ingTried = TRUE;
+    LOG("ING: init app=%08X base=%08X en=%d pages=%d\n", g_app, g_base, g_en, g_maxPage);
+    u32 app = g_app;
+    // native-style pills (89x33 DialogButton2 plate + text) for both editions,
+    // with the plate's own hover glow / pressed states; PNG art is the fallback
+    const wchar_t* prevTxt = g_en ? L"Previous" : L"上一页";
+    const wchar_t* nextTxt = g_en ? L"Next"      : L"下一页";
+    struct PillSet { void** n; void** hov; void** pr; int* pw; int* ph; };
+    PillSet sets[2] = {
+        { &g_ingPrev, &g_ingPrevH, &g_ingPrevP, &g_prevW, &g_prevH },
+        { &g_ingNext, &g_ingNextH, &g_ingNextP, &g_nextW, &g_nextH },
+    };
+    const wchar_t* txts[2] = { prevTxt, nextTxt };
+    const unsigned char* dibs[3] = { g_btnNormal, g_btnHover, g_btnPress };
+    for (int si = 0; si < 2; si++) {
+        int pw = 0, ph = 0;
+        unsigned char* imgs[3] = { 0, 0, 0 };
+        BOOL native = TRUE;
+        for (int st = 0; st < 3; st++) {
+            imgs[st] = RenderBtn(txts[si], &pw, &ph, dibs[st]);
+            if (!imgs[st] && st == 0) { native = FALSE; break; }  // normal must win
+            if (!imgs[st]) imgs[st] = imgs[0];                    // hover/press fall back
+        }
+        if (native) {
+            LOG("ING: pill %d native 89x33 (normal/hover/press)\n", si);
+        } else if (!g_en) {
+            // fallback: 69x17 PNG art (normal state only, no glow)
+            const char* fn = (si == 0) ? "pageprev.png" : "pagenext.png";
+            imgs[0] = LoadPillArt(fn, &pw, &ph);
+            LOG("ING: pill %d fallback %s %dx%d\n", si, fn, pw, ph);
+        } else {
+            imgs[0] = RenderBtn(txts[si], &pw, &ph, g_btnNormal);
+        }
+        for (int st = 0; st < 3; st++) {
+            if (imgs[st]) {
+                void* im = IngMakeImage(app, pw, ph, imgs[st]);
+                if (im) { *sets[si].pw = pw; *sets[si].ph = ph; }
+                switch (st) {
+                    case 0: if (im) *sets[si].n = im; break;
+                    case 1: if (im) *sets[si].hov = im; break;
+                    case 2: if (im) *sets[si].pr = im; break;
+                }
+                free(imgs[st]);
+            }
+        }
+    }
+    int labels = 0;
+    for (int i = 0; i < g_maxPage && i < PAGE_CAP; i++) {
+        int lw = 0, lh = 0;
+        unsigned char* p = RenderPageLabel(i, &lw, &lh);
+        if (p) {
+            g_ingLbl[i] = IngMakeImage(app, lw, lh, p);
+            if (g_ingLbl[i]) { g_ingLblW[i] = lw; g_ingLblH[i] = lh; labels++; }
+            free(p);
+        }
+    }
+    if (g_ingPrev && g_ingNext) {
+        g_ingOk = TRUE;
+        LOG("ING: ready pills=%dx%d/%dx%d labels=%d/%d\n",
+            g_prevW, g_prevH, g_nextW, g_nextH, labels, g_maxPage);
+    } else {
+        LOG("ING: init FAILED - keeping the overlay strip visible\n");
+    }
+}
+
 // ================= draw heartbeat (0x482EB0) =================
 // First 5 bytes are: 55 8B EC 6A FF  (push ebp; mov ebp,esp; push -1)
 // No relative branches, so replaying them is completely safe.
 static DWORD g_d_resume = 0;
+static DWORD g_d_ret = 0;
 static void TankRestore();
+// Runs when the Fish Setup draw RETURNS (see DrawTickHook): the screen has
+// finished painting for this frame, so whatever we blit now survives until
+// the next frame paints over it.  At thunk entry [esp] = the thiscall's
+// Graphics* argument (caller-cleans), [esp+4] = the caller's real return
+// address (stashed here by DrawTickHook).
+static void __declspec(naked) DrawPostThunk() {
+    __asm {
+        mov eax, [esp-4]      // gfx: Draw ends with "ret 4" (callee cleans its one
+                              // stack arg), so at thunk entry esp sits just above
+                              // the already-popped arg slot
+        push eax
+        call IngOnDraw        // cdecl - caller cleans its own argument
+        add esp, 4
+        // Draw's "ret 4" already consumed the return slot: at this point esp
+        // is exactly the caller's post-call esp and [esp] is the CALLER'S
+        // stack, not a return address.  Jump back to the stashed original.
+        push dword ptr [g_d_ret]
+        ret
+    }
+}
 __declspec(naked) static void DrawTickHook() {
     __asm {
-        ; on entry ECX = this = Board* (0x482EE3 does mov edi,ecx; [edi+0x11c])
+        ; on entry stack = [ret][gfx]; ECX = this = SimFishScreen*
+        ; NOTE: no pushad here -- the original body rebuilds its frame as
+        ; "push ebp / mov ebp,esp", so ebp-relative locals only line up if we
+        ; swap the return address BEFORE starting that prologue.  A pushad
+        ; between entry and push ebp shifts ebp down 32 bytes and every
+        ; [ebp+8]/[ebp-x] access in Draw's body reads garbage (silent exit).
         mov eax, ecx
         cmp eax, 0x10000
         jb  NOBOARD
         mov dword ptr [g_boardLive], eax
     NOBOARD:
-        pushad
         inc dword ptr [g_drawCount]
         ; 2026-11-20 SPLIT: ScanTick was name-system diagnostics only.  The
         ; draw heartbeat stays (BtnWatch uses g_drawCount), but no name work.
-        popad
-        push ebp
+        ; reroute this call's return so IngOnDraw runs AFTER the original draw
+        mov eax, [esp]                    ; original return address
+        mov dword ptr [g_d_ret], eax
+        mov dword ptr [esp], OFFSET DrawPostThunk
+        push ebp                          ; exact original prologue: [ebp+8] = gfx
         mov ebp, esp
-        push -1
-        jmp dword ptr [g_d_resume]    ; 0x482EB5
+        push 0FFFFFFFFh
+        jmp dword ptr [g_d_resume]    ; 0x482EB5: original body -> DrawPostThunk
     }
 }
 
@@ -1425,8 +1943,6 @@ static void DrawGoldButton(HDC hdc, int x, int y, int w, int h, const char* txt)
 // --- game-art pill buttons: DialogButton2.gif plates in 3 states ---
 static HBITMAP g_pgN = 0, g_pgH = 0, g_pgP = 0;
 static int     g_pgW = 0, g_pgHt = 0;
-static int     g_hoverBtn = 0;     // -1 prev / +1 next / 0 none
-static int     g_pressBtn = 0;     // -1 / +1 while left button is held
 static BOOL    g_trackMouse = FALSE;
 
 static HBITMAP LoadDibBitmap(const unsigned char* dib, int* wOut, int* hOut) {
@@ -1506,6 +2022,17 @@ static void PaintBtn(HDC hdc, RECT rc) {
     FillRect(hdc, &rc, bg);
     DeleteObject(bg);
 
+    if (g_ingOk) {
+        // The game draws the pager; this window only catches clicks on the two
+        // corner pill zones (alpha 1 = invisible but not click-through).
+        HBRUSH catchr = CreateSolidBrush(RGB(1, 1, 1));  // not the key colour
+        RECT zl = { 4, 0, 92, h };
+        RECT zr = { w - 92, 0, w - 4, h };
+        FillRect(hdc, &zl, catchr);
+        FillRect(hdc, &zr, catchr);
+        DeleteObject(catchr);
+        return;
+    }
     LoadPagerPlates();
     if (g_pgN) {
         // game-style pills (help screen Previous/Next look)
@@ -1536,11 +2063,11 @@ static void PaintBtn(HDC hdc, RECT rc) {
     SetTextColor(hdc, RGB(255, 235, 150));
     if (g_en) {
         char txt[32];
-        wsprintfA(txt, "Page %d / %d", g_page + 1, MAX_PAGE + 1);
+        wsprintfA(txt, "Page %d / %d", g_page + 1, g_maxPage);
         DrawTextA(hdc, txt, -1, &r3, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     } else {
         wchar_t txt[48];
-        wsprintfW(txt, L"第 %d / %d 页", g_page + 1, MAX_PAGE + 1);
+        wsprintfW(txt, L"第 %d / %d 页", g_page + 1, g_maxPage);
         DrawTextW(hdc, txt, -1, &r3, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
@@ -1552,7 +2079,30 @@ static LRESULT CALLBACK BtnProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     // Fullscreen work is done on this thread, never inside the game's WndProc:
     // ChangeDisplaySettings broadcasts WM_DISPLAYCHANGE, and doing that while
     // the game is blocked in a message handler can deadlock it.
+    if (m == WM_NCHITTEST) {
+        // Only the two pill zones are interactive; everything else in
+        // this strip (including the area over the game's own bottom
+        // buttons) must pass clicks straight through.  Colour-key alone
+        // proved unreliable here (with LWA_ALPHA also set some hosts
+        // still hit-test the window), so decide explicitly.
+        POINT pt = { (short)LOWORD(l), (short)HIWORD(l) };
+        ScreenToClient(h, &pt);
+        RECT rc; GetClientRect(h, &rc);
+        if (PgZone(pt.x, rc.right - rc.left)) return HTCLIENT;
+        return HTTRANSPARENT;
+    }
+    if (m == WM_MOUSEACTIVATE) {
+        // Clicking a pill must not steal the foreground from the game:
+        // activating this strip used to deactivate the game window
+        // (music stops, screen dims) until the player clicked back.
+        return MA_NOACTIVATE;
+    }
     if (m == WM_PAINT) {
+        // ING mode: alpha 1 keeps the two pill zones clickable but invisible
+        // (colour-keyed pixels stay fully click-through).  Without ING the
+        // strip still renders itself at full opacity as before.
+        SetLayeredWindowAttributes(h, RGB(1, 2, 3), g_ingOk ? 1 : 255,
+                                   LWA_COLORKEY | LWA_ALPHA);
         PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
         RECT rc; GetClientRect(h, &rc); PaintBtn(dc, rc);
         EndPaint(h, &ps); return 0;
@@ -1618,6 +2168,59 @@ static LRESULT CALLBACK BtnProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProc(h, m, w, l);
 }
 
+// --- low-level mouse hook for the pill zones ---------------------------------
+// The strip itself is WS_EX_TRANSPARENT, so every click falls through to the
+// game; the two pill rects are handled here instead.  This is what makes the
+// middle of the strip (page label / the area over the game's own bottom
+// buttons) clickable again while the pills keep working.
+static HHOOK g_pgMouseHook = 0;
+static int   g_llDown = 0;             // pill currently held (-1 prev / 1 next)
+
+static bool PgHitPill(POINT spt, int* zone) {
+    if (!g_btnHwnd || !IsWindowVisible(g_btnHwnd)) return false;
+    if (!g_ingOk || !g_btnShown) return false;
+    RECT wr; GetWindowRect(g_btnHwnd, &wr);
+    if (spt.x < wr.left || spt.x >= wr.right || spt.y < wr.top || spt.y >= wr.bottom)
+        return false;
+    RECT rc; GetClientRect(g_btnHwnd, &rc);
+    int wd = rc.right - rc.left, ht = rc.bottom - rc.top;
+    int x = spt.x - wr.left, y = spt.y - wr.top;
+    if (y < ht - 34) return false;     // pills occupy the bottom 34 px only
+    int nb = PgZone(x, wd);
+    if (!nb) return false;
+    *zone = nb;
+    return true;
+}
+
+static LRESULT CALLBACK PgMouseProc(int code, WPARAM w, LPARAM l) {
+    if (code == HC_ACTION && g_ingOk && g_btnShown && g_btnHwnd) {
+        MSLLHOOKSTRUCT* ms = (MSLLHOOKSTRUCT*)l;
+        int z = 0;
+        bool hit = PgHitPill(ms->pt, &z);
+        if (w == WM_MOUSEMOVE) {
+            int nb = hit ? z : 0;
+            if (nb != g_hoverBtn) { g_hoverBtn = nb; InvalidateRect(g_btnHwnd, NULL, FALSE); }
+        } else if (w == WM_LBUTTONDOWN) {
+            if (hit) {
+                g_llDown = z; g_pressBtn = z;
+                InvalidateRect(g_btnHwnd, NULL, FALSE);
+                return 1;                  // swallow: never reaches the game
+            }
+        } else if (w == WM_LBUTTONUP) {
+            if (g_llDown) {
+                int dir = g_llDown;
+                g_llDown = 0; g_pressBtn = 0;
+                InvalidateRect(g_btnHwnd, NULL, FALSE);
+                int z2 = 0;
+                if (dir == (PgHitPill(ms->pt, &z2) ? z2 : 0) && g_gameHwnd)
+                    PostMessage(g_gameHwnd, WM_PAGE, (WPARAM)dir, 0);
+                return 1;
+            }
+        }
+    }
+    return CallNextHookEx(NULL, code, w, l);
+}
+
 // Owns the pager strip for the whole session.  A window is destroyed when its
 // creating thread exits, so this thread parks in GetMessage() forever instead of
 // returning like the start-up worker does.
@@ -1638,11 +2241,11 @@ static DWORD WINAPI BtnThread(LPVOID) {
     RegisterClassEx(&wc);
     // Parent = the game window, which makes this an OWNED window: it follows the
     // game's z-order instead of fighting for global topmost.
-    g_btnHwnd = CreateWindowExA(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+    g_btnHwnd = CreateWindowExA(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         "TankPageBtn", "", WS_POPUP, 0, 0, 272, 36,
         g_gameHwnd, 0, wc.hInstance, 0);
     if (!g_btnHwnd) { LOG("btn create failed\n"); return 0; }
-    SetLayeredWindowAttributes(g_btnHwnd, RGB(1, 2, 3), 0, LWA_COLORKEY);
+    SetLayeredWindowAttributes(g_btnHwnd, RGB(1, 2, 3), 255, LWA_COLORKEY | LWA_ALPHA);
     RECT gr; if (g_gameHwnd) GetWindowRect(g_gameHwnd, &gr);
     else { gr.left = 100; gr.top = 100; gr.right = 900; gr.bottom = 700; }
     SetWindowPos(g_btnHwnd, NULL,
@@ -1657,6 +2260,9 @@ static DWORD WINAPI BtnThread(LPVOID) {
     BOOL hk1 = RegisterHotKey(g_btnHwnd, HK_NEXT, 0, VK_NEXT);
     BOOL hk2 = RegisterHotKey(g_btnHwnd, HK_PREV, 0, VK_PRIOR);
     LOG("btn hwnd=%08X hotkeys PgDn=%d PgUp=%d\n", (DWORD)g_btnHwnd, hk1, hk2);
+    g_pgMouseHook = SetWindowsHookExA(WH_MOUSE_LL, PgMouseProc,
+                                      GetModuleHandleA(NULL), 0);
+    LOG("btn: mouse hook %d\n", (int)(g_pgMouseHook != 0));
     MSG msg;
     while (GetMessageA(&msg, NULL, 0, 0)) {
         TranslateMessage(&msg);
@@ -1672,7 +2278,7 @@ static void DoPage(int dir) {
     if (!g_btnShown) { LOG("page ignored (not in fish setup)\n"); return; }
     int np = g_page + dir;
     if (np < 0) np = 0;
-    if (np > MAX_PAGE) np = MAX_PAGE;
+    if (np > g_maxPage - 1) np = g_maxPage - 1;
     if (np == g_page) { LOG("page unchanged (%d)\n", g_page); return; }
     g_page = np;
     LOG("WM_PAGE dir=%d -> page=%d pageStart=%d\n", dir, g_page, g_page * 20);
@@ -1734,6 +2340,12 @@ static LRESULT CALLBACK GameProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         LOG("display: WM_DISPLAYCHANGE %ux%u bpp=%u\n",
             (unsigned)LOWORD(l), (unsigned)HIWORD(l), (unsigned)w);
     }
+
+    // Note: the game always hides the system cursor and paints its own
+    // software cursor (cursor_pointer / cursor_hand.gif); the "Custom Cursors"
+    // option only switches which image it draws.  Over the pager pills the
+    // game's own cursor is shown (the strip is transparent), so we never touch
+    // SetCursor here -- that would draw a second cursor.
     return CallWindowProc(g_oldProc, h, m, w, l);
 }
 
@@ -1745,6 +2357,7 @@ static DWORD WINAPI BtnWatch(LPVOID) {
     while (1) {
         Sleep(120);
         tick++;
+        IngTick();   // ING init: build the in-game pager images once
 
         // Fullscreen requests (options dialog / Alt+Enter) are replayed by the
         // loader's watchdog now; this thread only owns the pager strip.
@@ -2056,7 +2669,7 @@ static void InstallHooks() {
     // user32/win32u display-change blocks, window clamps, F11, desktop heal)
     // lives in the mod loader now and runs before any mod loads.
 
-    LOG("hooks installed. capacity=%d, pages=%d\n", TANK_MAX, MAX_PAGE + 1);
+    LOG("hooks installed. capacity=%d, pages=%d\n", TANK_MAX, g_maxPage);
 }
 
 // ================= startup environment fixes =================
@@ -2089,9 +2702,45 @@ static DWORD WINAPI Worker(LPVOID) {
     return 0;
 }
 
-BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID) {
-    if (reason == DLL_PROCESS_ATTACH) {
+// Crash tracer: log any unhandled exception's address (module-relative)
+static long __stdcall CrashFilter(EXCEPTION_POINTERS* ep) {
+    if (ep && ep->ExceptionRecord) {
+        DWORD ea = (DWORD)(uintptr_t)ep->ExceptionRecord->ExceptionAddress;
+        LOG("CRASH code=%08X addr=%08X (exe+%08X) tid=%lu\n",
+            ep->ExceptionRecord->ExceptionCode, ea,
+            (unsigned)(ea - 0x400000u), GetCurrentThreadId());
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+// VEH crash tracer: additive (SetUnhandledExceptionFilter can be replaced by
+// other modules), logs the first N access violations with faulting address.
+static volatile LONG g_vehLogged = 0;
+static HMODULE g_selfMod = NULL;
+static long __stdcall VectCrash(EXCEPTION_POINTERS* ep) {
+    if (ep && ep->ExceptionRecord && g_vehLogged < 24) {
+        DWORD code = ep->ExceptionRecord->ExceptionCode;
+        if (code == 0xC0000005 || code == 0xC00000FD || code == 0xC0000409) {
+            InterlockedIncrement(&g_vehLogged);
+            DWORD ea = (DWORD)(uintptr_t)ep->ExceptionRecord->ExceptionAddress;
+            DWORD fa = (ep->ExceptionRecord->NumberParameters >= 2)
+                     ? (DWORD)(uintptr_t)ep->ExceptionRecord->ExceptionInformation[1] : 0;
+            DWORD eip = (ep->ContextRecord) ? ep->ContextRecord->Eip : 0;
+            DWORD self = (DWORD)(uintptr_t)g_selfMod;
+            LOG("VEH code=%08X ip=%08X fault=%08X self=%08X self+%08X n=%ld\n",
+                code, eip, fa, self,
+                (self && eip >= self && eip < self + 0x200000) ? (eip - self) : 0xFFFFFFFFu,
+                g_vehLogged);
+        }
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID) {    if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(h);
+        // Crash tracer: log any unhandled exception's address (module-relative)
+        g_selfMod = h;
+        SetUnhandledExceptionFilter(CrashFilter);
+        AddVectoredExceptionHandler(0, VectCrash);
         // Remember our own folder (where mod.dll lives) so mod data files stay
         // with the mod no matter which subfolder of mods\ it is installed in.
         if (!g_modDir[0]) {
@@ -2099,6 +2748,7 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID) {
             char* m = strrchr(g_modDir, '\\');
             if (m) *(m + 1) = 0;
         }
+        LoadConfig();
         GetModuleFileNameA(NULL, g_logpath, MAX_PATH);
         char* s = strrchr(g_logpath, '\\'); if (s) *(s + 1) = 0;
         strcat_s(g_logpath, MAX_PATH, "logs");
